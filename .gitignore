@@ -1,0 +1,13 @@
+# Runtime/task inputs and transient state (do not publish uploaded archives/logs)
+runtime/
+
+# Local/private memory and caches
+memory/
+.openclaw/
+*.log
+*.tmp
+
+# OS/editor noise
+.DS_Store
+.vscode/
+.idea/
