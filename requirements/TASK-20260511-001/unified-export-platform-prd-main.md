@@ -46,13 +46,15 @@
 
 ### 4.1 Provider Contract
 
-provider contract 细节由执行团队自动补充，并在后续 Issue/技术方案中固化，包括：
+provider contract 已在 `docs/contracts/provider-contract-v1.md` 以 `export-provider.v1` 锁定，覆盖：
 
 - 请求/响应字段。
 - 错误映射。
-- metadata -> count -> query -> render 调用约束。
+- Excel/CSV/ZIP 主路径 `metadata -> count -> query` 调用约束。
+- Word/PDF/CUSTOM 渲染路径 `metadata -> render` 调用约束。
 - 超时/重试策略。
 - 契约版本兼容策略。
+- `provider_gap`、`renderer_failure`、`cancel_requested` 仅作为内部测试/分析标签，不作为对外状态或错误码暴露。
 
 ### 4.2 认证边界
 

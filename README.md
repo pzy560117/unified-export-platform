@@ -8,6 +8,14 @@
 - 当前阶段：planning / ready_for_issue_revision
 - 主要 PRD：`requirements/TASK-20260511-001/unified-export-platform-prd-main.md`
 - Issue 拆分：`planning/issues/TASK-20260511-001/issue-split.md`
+- 契约索引：`docs/contracts/README.md`
+- Provider Contract：`docs/contracts/provider-contract-v1.md`
+- 认证边界与调用方上下文：`docs/contracts/auth-boundary-and-caller-context-v1.md`
+- 导出任务创建接口：`docs/contracts/export-task-create-api-v1.md`
+- 导出任务详情/进度查询接口：`docs/contracts/export-task-detail-api-v1.md`
+- 导出任务历史分页接口：`docs/contracts/export-task-history-list-api-v1.md`
+- ISSUE-004/005/006 任务服务实现：`src/export/task-service.js`
+- 采购订单样板：`docs/samples/purchase-order-export-sample-v1.md`
 - Milestone 拆分：`planning/milestones/TASK-20260511-001/milestone-split.md`
 
 ## 公开仓库说明
