@@ -1165,6 +1165,30 @@ function toTaskDetailResponse(task) {
   };
 }
 
+function toTaskMutationResponse(task, extra = {}) {
+  return {
+    taskId: task.taskId,
+    status: task.status,
+    ...extra,
+  };
+}
+
+function invalidTaskStateResponse(action, task) {
+  return {
+    status: 409,
+    body: {
+      errorCode: 'INVALID_TASK_STATE',
+      message: `task status ${task.status} cannot be ${action}`,
+      taskId: task.taskId,
+      status: task.status,
+    },
+  };
+}
+
+function isCancelRequested(task) {
+  return task?.cancelRequested === true;
+}
+
 function createTaskId(now = new Date()) {
   const timestamp = now.toISOString().replace(/[-:.TZ]/g, '');
   return `task_${timestamp}_${crypto.randomBytes(8).toString('hex')}`;
@@ -1751,6 +1775,8 @@ function createExportTaskService(options = {}) {
       status: 'FAILED',
       errorMessage,
       errorCode,
+      cancelRequested: false,
+      cancelRequestedAt: null,
       lockOwnerId: null,
       lockAcquiredAt: null,
       lockExpiresAt: null,
@@ -1775,6 +1801,171 @@ function createExportTaskService(options = {}) {
         errorCode,
         message: errorMessage,
       },
+    };
+  }
+
+  function cancelTask(taskId, options = {}) {
+    const normalizedTaskId = normalizeTaskId(taskId);
+    const existing = repository.get(normalizedTaskId);
+    if (!existing) {
+      throw new ExportTaskError('TASK_NOT_FOUND', 404, 'task not found');
+    }
+    const canceledAt = (options.now ?? now()).toISOString();
+    const callerContext = options.callerContext ?? existing.callerContext;
+
+    // Given 用户请求取消 PENDING/FAILED/EXECUTING 任务
+    // When 任务尚未执行或已失败，则直接进入 CANCELED；执行中只写内部 cancel_requested 标记
+    // Then 对外状态只返回正式状态值，非法状态返回 INVALID_TASK_STATE。
+    if (existing.status === 'PENDING' || existing.status === 'FAILED') {
+      const updated = repository.update(normalizedTaskId, {
+        status: 'CANCELED',
+        cancelRequested: false,
+        cancelRequestedAt: null,
+        lockOwnerId: null,
+        lockAcquiredAt: null,
+        lockExpiresAt: null,
+        updatedAt: canceledAt,
+        canceledAt,
+      });
+      appendTraceLogs(updated, {
+        action: 'CANCEL',
+        status: updated.status,
+        message: 'export task canceled',
+        callerContext,
+        createdAt: canceledAt,
+        details: {
+          fromStatus: existing.status,
+        },
+      });
+      return {
+        status: 200,
+        body: toTaskMutationResponse(updated),
+      };
+    }
+
+    if (existing.status === 'EXECUTING') {
+      if (isCancelRequested(existing)) {
+        return {
+          status: 202,
+          body: toTaskMutationResponse(existing, { message: 'cancel requested and will close at batch boundary' }),
+        };
+      }
+      const updated = repository.update(normalizedTaskId, {
+        cancelRequested: true,
+        cancelRequestedAt: canceledAt,
+        updatedAt: canceledAt,
+      });
+      appendTraceLogs(updated, {
+        action: 'CANCEL',
+        status: updated.status,
+        message: 'export task cancel requested and will close at batch boundary',
+        callerContext,
+        createdAt: canceledAt,
+        details: {
+          fromStatus: existing.status,
+          result: 'REQUESTED',
+          cancelRequested: true,
+        },
+      });
+      return {
+        status: 202,
+        body: toTaskMutationResponse(updated, { message: 'cancel requested and will close at batch boundary' }),
+      };
+    }
+
+    return invalidTaskStateResponse('canceled', existing);
+  }
+
+  function closeCanceledExecutingTask(taskId, options = {}) {
+    const normalizedTaskId = normalizeTaskId(taskId);
+    const existing = repository.get(normalizedTaskId);
+    if (!existing) {
+      throw new ExportTaskError('TASK_NOT_FOUND', 404, 'task not found');
+    }
+    if (existing.status !== 'EXECUTING' || !isCancelRequested(existing)) {
+      return null;
+    }
+    const canceledAt = (options.now ?? now()).toISOString();
+    const updated = repository.update(normalizedTaskId, {
+      status: 'CANCELED',
+      cancelRequested: false,
+      cancelRequestedAt: null,
+      lockOwnerId: null,
+      lockAcquiredAt: null,
+      lockExpiresAt: null,
+      updatedAt: canceledAt,
+      canceledAt,
+    });
+    appendTraceLogs(updated, {
+      action: 'CANCEL',
+      status: updated.status,
+      message: 'export task canceled at execution batch boundary',
+      callerContext: options.callerContext ?? updated.callerContext,
+      createdAt: canceledAt,
+      details: {
+        fromStatus: existing.status,
+        cancelRequestedAt: existing.cancelRequestedAt ?? null,
+        batchBoundary: true,
+      },
+    });
+    return {
+      status: 200,
+      body: updated,
+    };
+  }
+
+  function settleCanceledExecutingTask(taskOrId, options = {}) {
+    const taskId = typeof taskOrId === 'string' ? taskOrId : taskOrId?.taskId;
+    return closeCanceledExecutingTask(taskId, options);
+  }
+
+  function retryTask(taskId, options = {}) {
+    const normalizedTaskId = normalizeTaskId(taskId);
+    const existing = repository.get(normalizedTaskId);
+    if (!existing) {
+      throw new ExportTaskError('TASK_NOT_FOUND', 404, 'task not found');
+    }
+    const retriedAt = (options.now ?? now()).toISOString();
+    const callerContext = options.callerContext ?? existing.callerContext;
+
+    // Given 用户请求重试 PENDING/FAILED 任务
+    // When FAILED 任务按同一 taskId 回到 PENDING，PENDING 重试保持待执行幂等
+    // Then 清理上一轮失败/锁/文件状态并记录 RETRY；COMPLETED/EXECUTING/CANCELED/EXPIRED 返回非法状态错误。
+    if (existing.status !== 'PENDING' && existing.status !== 'FAILED') {
+      return invalidTaskStateResponse('retried', existing);
+    }
+    const updated = repository.update(normalizedTaskId, {
+      status: 'PENDING',
+      totalCount: null,
+      processedCount: 0,
+      progressPercent: 0,
+      errorMessage: null,
+      errorCode: null,
+      cancelRequested: false,
+      cancelRequestedAt: null,
+      lockOwnerId: null,
+      lockAcquiredAt: null,
+      lockExpiresAt: null,
+      failedAt: null,
+      completedAt: null,
+      file: null,
+      updatedAt: retriedAt,
+      retriedAt,
+    });
+    appendTraceLogs(updated, {
+      action: 'RETRY',
+      status: updated.status,
+      message: existing.status === 'PENDING' ? 'export task retry kept pending' : 'export task retried',
+      callerContext,
+      createdAt: retriedAt,
+      details: {
+        fromStatus: existing.status,
+        previousErrorCode: existing.errorCode ?? null,
+      },
+    });
+    return {
+      status: 200,
+      body: toTaskMutationResponse(updated),
     };
   }
 
@@ -1809,6 +2000,10 @@ function createExportTaskService(options = {}) {
     updateTaskProgress,
     completeTask,
     failTask,
+    cancelTask,
+    closeCanceledExecutingTask,
+    settleCanceledExecutingTask,
+    retryTask,
     downloadTaskResult,
     cleanupExpiredTasks,
     recordTaskEvent,
@@ -2065,6 +2260,14 @@ function createExportTaskExecutor(options = {}) {
           processedCount,
           progressPercent: calculateProgressPercent(totalCount, processedCount),
         }, { now: now(), callerContext: task.callerContext });
+        const cancelClosure = service.closeCanceledExecutingTask?.(normalizedTaskId, {
+          now: now(),
+          callerContext: task.callerContext,
+        });
+        if (cancelClosure) {
+          await fileWriter.close?.();
+          return cancelClosure;
+        }
       }
       await fileWriter.close?.();
       const baseFileManifest = typeof fileWriter.getFileManifest === 'function'
@@ -2262,7 +2465,43 @@ function handleTaskLogRequest(service, httpRequest) {
   }
 }
 
+function handleTaskMutationRequest(service, httpRequest) {
+  if (httpRequest?.method !== 'POST') {
+    return {
+      status: 404,
+      body: {
+        errorCode: 'NOT_FOUND',
+        message: 'route not found',
+      },
+    };
+  }
+
+  const match = typeof httpRequest.path === 'string' && httpRequest.path.match(/^\/api\/export\/tasks\/([^/]+)\/(cancel|retry)$/);
+  if (!match) {
+    return {
+      status: 404,
+      body: {
+        errorCode: 'NOT_FOUND',
+        message: 'route not found',
+      },
+    };
+  }
+
+  try {
+    const taskId = decodeURIComponent(match[1]);
+    if (match[2] === 'cancel') {
+      return service.cancelTask(taskId, { callerContext: httpRequest.callerContext });
+    }
+    return service.retryTask(taskId, { callerContext: httpRequest.callerContext });
+  } catch (error) {
+    return mapErrorToResponse(error);
+  }
+}
+
 function handleExportTaskRequest(service, httpRequest) {
+  if (httpRequest?.method === 'POST' && typeof httpRequest.path === 'string' && /\/(cancel|retry)$/.test(httpRequest.path)) {
+    return handleTaskMutationRequest(service, httpRequest);
+  }
   if (httpRequest?.method === 'POST' && httpRequest?.path === '/api/export/tasks') {
     return handleCreateExportTaskRequest(service, httpRequest);
   }
@@ -2360,6 +2599,7 @@ module.exports = {
   handleGetExportTaskRequest,
   handleDownloadExportTaskRequest,
   handleTaskLogRequest,
+  handleTaskMutationRequest,
   handleExportTaskRequest,
   handleRegistryRequest,
   mapErrorToResponse,
@@ -2367,6 +2607,7 @@ module.exports = {
   toTaskListItem,
   toTaskDetailResponse,
   sanitizeErrorMessage,
+  isCancelRequested,
   redactLogDetails,
   isLockExpired,
   DEFAULT_SUBSYSTEM_CONCURRENCY_LIMIT,
