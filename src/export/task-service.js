@@ -449,6 +449,11 @@ function auditValue(value) {
 const SENSITIVE_LOG_KEY_PATTERN = /(token|secret|password|cookie|credential|privateKey|authorization)/i;
 const SENSITIVE_LOG_VALUE_PATTERN = /(token|secret|password|cookie|credential|privateKey|authorization)\s*[:=]\s*[^\s,;]+/ig;
 const TRACEABLE_TASK_ACTIONS = Object.freeze(['CREATE', 'EXECUTE', 'PROGRESS', 'COMPLETE', 'FAIL', 'DOWNLOAD', 'CANCEL', 'RETRY', 'CLEANUP']);
+const RENDER_FORMATS = Object.freeze(['WORD', 'PDF', 'CUSTOM']);
+
+function isRendererFormat(format) {
+  return RENDER_FORMATS.includes(normalizeExportFormat(format));
+}
 
 function sanitizeErrorMessage(message, fallback = 'export task failed') {
   if (typeof message !== 'string' || message.trim() === '') {
@@ -468,6 +473,7 @@ function normalizeRetryPolicy(retryPolicy = {}) {
     metadata: { maxAttempts: 2 },
     count: { maxAttempts: 2 },
     query: { maxAttempts: 3 },
+    render: { maxAttempts: 2 },
   };
   return Object.fromEntries(Object.entries(defaults).map(([api, fallback]) => {
     const configured = retryPolicy?.[api] ?? {};
@@ -669,9 +675,65 @@ function createProviderRequest({ task, requestId, extra = {} }) {
 }
 
 function assertProviderClient(providerClient) {
-  if (!providerClient || typeof providerClient.metadata !== 'function' || typeof providerClient.count !== 'function' || typeof providerClient.query !== 'function') {
-    throw new ExportTaskError('INVALID_PROVIDER_CLIENT', 500, 'provider client must implement metadata/count/query');
+  if (!providerClient || typeof providerClient.metadata !== 'function') {
+    throw new ExportTaskError('INVALID_PROVIDER_CLIENT', 500, 'provider client must implement metadata and count/query or render');
   }
+}
+
+function assertQueryProviderClient(providerClient) {
+  if (typeof providerClient.count !== 'function' || typeof providerClient.query !== 'function') {
+    throw new ExportTaskError('INVALID_PROVIDER_CLIENT', 500, 'provider client must implement count/query for tabular exports');
+  }
+}
+
+function assertRenderProviderClient(providerClient) {
+  if (typeof providerClient.render !== 'function') {
+    throw new ExportTaskError('PROVIDER_RENDER_UNSUPPORTED', 422, 'provider render endpoint is required for WORD/PDF/CUSTOM exports', {
+      analysisTag: 'provider_gap',
+    });
+  }
+}
+
+function assertRendererCapability(metadata, task) {
+  const supportedFormats = Array.isArray(metadata?.supportedFormats)
+    ? metadata.supportedFormats.map(normalizeExportFormat)
+    : [];
+  if (!supportedFormats.includes(normalizeExportFormat(task.format)) || !metadata?.render) {
+    throw new ExportTaskError('PROVIDER_RENDER_UNSUPPORTED', 422, 'provider does not support requested render format', {
+      analysisTag: 'provider_gap',
+      format: normalizeExportFormat(task.format),
+    });
+  }
+}
+
+function createRenderFileManifest(renderResponse, task) {
+  if (!renderResponse || typeof renderResponse !== 'object' || Array.isArray(renderResponse)) {
+    throw new ExportTaskError('PROVIDER_RENDER_FAILED', 500, 'provider render response is invalid', {
+      analysisTag: 'renderer_failure',
+    });
+  }
+  const hasInlineContent = typeof renderResponse.contentBase64 === 'string' && renderResponse.contentBase64.trim() !== '';
+  const hasTemporaryUrl = typeof renderResponse.temporaryUrl === 'string' && renderResponse.temporaryUrl.trim() !== '';
+  if (!hasInlineContent && !hasTemporaryUrl) {
+    throw new ExportTaskError('PROVIDER_RENDER_FAILED', 500, 'provider render must return contentBase64 or temporaryUrl', {
+      analysisTag: 'renderer_failure',
+    });
+  }
+  const contentType = typeof renderResponse.contentType === 'string' && renderResponse.contentType.trim() !== ''
+    ? renderResponse.contentType.trim()
+    : 'application/octet-stream';
+  const fileName = sanitizeExportFileName(renderResponse.fileName ?? `${task.taskCode}-${task.taskId}.${normalizeExportFormat(task.format).toLowerCase()}`);
+  const contentBytes = hasInlineContent ? Buffer.byteLength(renderResponse.contentBase64, 'base64') : null;
+  return {
+    type: contentType,
+    fileName,
+    format: normalizeExportFormat(task.format),
+    fileStrategy: 'PROVIDER_RENDER',
+    contentSource: hasInlineContent ? 'contentBase64' : 'temporaryUrl',
+    ...(contentBytes !== null ? { sizeBytes: contentBytes } : {}),
+    ...(hasTemporaryUrl ? { temporaryUrl: renderResponse.temporaryUrl.trim() } : {}),
+    ...(typeof renderResponse.checksum === 'string' && renderResponse.checksum.trim() !== '' ? { checksum: renderResponse.checksum.trim() } : {}),
+  };
 }
 
 class InMemoryExportFileWriter {
@@ -1404,8 +1466,8 @@ function createExportTaskService(options = {}) {
       throw new ExportTaskError('QUERY_PARAMS_TOO_LARGE', 400, 'queryParams exceeds maxQueryParamBytes');
     }
 
-    const format = typeof request.format === 'string' && request.format.trim() !== '' ? request.format : 'XLSX';
-    if (Array.isArray(registryEntry.supportedFormats) && !registryEntry.supportedFormats.includes(format)) {
+    const format = normalizeExportFormat(request.format);
+    if (Array.isArray(registryEntry.supportedFormats) && !registryEntry.supportedFormats.map(normalizeExportFormat).includes(format)) {
       throw new ExportTaskError('UNSUPPORTED_FORMAT', 400, 'format is not supported by taskCode');
     }
 
@@ -2198,6 +2260,43 @@ function createExportTaskExecutor(options = {}) {
         request: metadataRequest,
         invoke: (request) => providerClient.metadata(request),
       });
+
+      if (isRendererFormat(task.format)) {
+        // Given Word/PDF/CUSTOM tasks use provider-owned complex templates
+        // When the worker executes a render format
+        // Then route metadata -> render only, record render failure with standard provider errors, and keep provider_gap/renderer_failure as internal analysis tags rather than public task states.
+        assertRenderProviderClient(providerClient);
+        assertRendererCapability(metadata, task);
+        const renderRequest = createProviderRequest({
+          task,
+          requestId: requestIdFactory(task, 'render'),
+          extra: {
+            templateCode: options.templateCode ?? task.queryParams?.templateCode,
+            renderOptions: clonePlainObject(options.renderOptions ?? task.queryParams?.renderOptions),
+          },
+        });
+        const renderResponse = await callProviderWithRetry({
+          api: 'render',
+          task,
+          request: renderRequest,
+          invoke: (request) => providerClient.render(request),
+        });
+        const fileManifest = createRenderFileManifest(renderResponse, task);
+        service.updateTaskProgress(normalizedTaskId, {
+          totalCount: 1,
+          processedCount: 1,
+          progressPercent: 100,
+        }, { now: now(), callerContext: task.callerContext });
+        return service.completeTask(normalizedTaskId, {
+          totalCount: 1,
+          processedCount: 1,
+          now: now(),
+          callerContext: task.callerContext,
+          file: fileManifest,
+        });
+      }
+
+      assertQueryProviderClient(providerClient);
       const pageSize = normalizeProviderPageSize(options.pageSize, metadata);
       const singleFileRowLimit = resolveSingleFileRowLimit({ task, metadata, service, explicitLimit: options.singleFileRowLimit });
       if (typeof fileWriter.configure === 'function') {
